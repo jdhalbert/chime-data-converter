@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Transaction JSON/HTML to CSV Converter for Chime, Marcus & X Money</title>
+    <title>Transaction JSON/HTML to CSV Converter for Chime, Marcus, X Money & PayPal</title>
     <style>
         body {
             font-family: Arial, sans-serif;
@@ -46,9 +46,9 @@
     </style>
 </head>
 <body>
-    <h1>Chime, Marcus & X Money Transaction to CSV Converter</h1>
+    <h1>Chime, Marcus, X Money & PayPal Transaction to CSV Converter</h1>
 
-    <p>Paste a full transaction JSON payload, or upload/paste a saved HTML page from X Money. Processing is done in your browser. No data leaves your machine.</p>
+    <p>Paste a full transaction JSON payload, or upload/paste a saved HTML page from X Money or PayPal. Processing is done in your browser. No data leaves your machine.</p>
 
     <p><strong>Chime:</strong> Go to <a href="https://chime.com" target="_blank" rel="noopener noreferrer">chime.com</a>, press F12, and log in. In the Network → Fetch/XHR tab, find the <code>graphql</code> response that contains JSON-formatted transaction data.</p>
 
@@ -57,6 +57,8 @@
     <p><strong>X Money (JSON):</strong> Go to <a href="https://x.com/i/money" target="_blank" rel="noopener noreferrer">x.com/i/money</a> (or the Money tab in the X app web view), press F12, and open Network → Fetch/XHR. Find a GraphQL response whose JSON contains <code>data.get_transactions.items</code> and copy the entire response body.</p>
 
     <p><strong>X Money (HTML):</strong> On the X Money transactions page, save the page as HTML (Complete) via your browser's Save Page As, or copy the full page source. Then upload the .html file below or paste its contents into the text box. The tool extracts the visible transaction list (dates, payees, amounts, notes).</p>
+
+    <p><strong>PayPal (HTML):</strong> Go to <a href="https://www.paypal.com/myaccount/activities" target="_blank" rel="noopener noreferrer">paypal.com/myaccount/activities</a>, select your desired date range (and click "See more" if needed), then save the page as HTML via your browser's Save Page As or copy the full page source. Upload the .html file below or paste its contents into the text box.</p>
 
     <p>Copy and paste the entire transaction data into the box below, or upload an HTML file:</p>
 
@@ -115,13 +117,13 @@
                     transactions = result.transactions;
                     source = result.source;
                 } catch (jsonError) {
-                    // Not valid JSON — try as HTML (X Money page)
-                    if (input.includes('<') && (input.includes('transactions-day-') || input.toLowerCase().includes('<html'))) {
+                    // Not valid JSON — try as HTML (X Money or PayPal page)
+                    if (isRecognizableHTMLInput(input)) {
                         const result = extractFromHTML(input);
                         transactions = result.transactions;
                         source = result.source;
                     } else {
-                        throw new Error('Input is neither valid JSON nor a recognizable X Money HTML page.');
+                        throw new Error('Input is neither valid JSON nor a recognizable X Money or PayPal HTML page.');
                     }
                 }
 
@@ -136,6 +138,17 @@
             } catch (error) {
                 errorDiv.textContent = `Error: ${error.message}`;
             }
+        }
+
+        function isRecognizableHTMLInput(input) {
+            if (!input || !input.includes('<')) return false;
+            const lower = input.toLowerCase();
+            return input.includes('transactions-day-')
+                || input.includes('js_transactionItem-')
+                || input.includes('__react_data__')
+                || input.includes('activity_transaction_overview')
+                || lower.includes('paypal.com/myaccount/activities')
+                || lower.includes('<html');
         }
 
         function extractTransactions(data) {
@@ -170,7 +183,15 @@
                 };
             }
 
-            throw new Error("Unknown JSON format. Please provide valid Chime, Marcus, or X Money transaction data.");
+            const paypalItems = getPayPalJsonItems(data);
+            if (paypalItems) {
+                return {
+                    transactions: paypalItems.map((t, idx) => mapPayPalJsonTransaction(t, paypalItems.length - idx)),
+                    source: 'PayPal'
+                };
+            }
+
+            throw new Error("Unknown JSON format. Please provide valid Chime, Marcus, X Money, or PayPal transaction data.");
         }
 
         function extractFromHTML(html) {
@@ -228,16 +249,477 @@
                 });
             }
 
+            // If not X Money DOM, check for PayPal Activities HTML
+            if (!transactions.length && isPayPalHTML(doc, html)) {
+                return extractPayPalFromHTML(doc, html);
+            }
+
             // Fallback: regex extraction from raw HTML (handles complex saved pages where DOMParser misses elements)
             if (!transactions.length) {
                 transactions = extractTransactionsFromRawHTML(html);
             }
 
             if (!transactions.length) {
-                throw new Error('No transaction day sections found in the HTML. Make sure it is a saved X Money transactions page.');
+                throw new Error('No transactions found in the HTML. Make sure it is a saved X Money transactions or PayPal Activities page.');
             }
 
             return { transactions, source: 'X Money HTML' };
+        }
+
+        function isPayPalHTML(doc, html) {
+            if (doc.querySelector('.list_item[class*="js_transactionItem-"], .list_item[aria-controls^="transactionDetails-"]')) {
+                return true;
+            }
+            const reactEl = doc.querySelector('[id="__react_data__"]');
+            if (reactEl && reactEl.getAttribute('data')) {
+                const reactInfo = extractPayPalReactData(doc);
+                if (reactInfo && reactInfo.activityModal) return true;
+            }
+            const lower = (html || '').toLowerCase();
+            return lower.includes('paypal.com/myaccount/activities')
+                || (html || '').includes('js_transactionItem-')
+                || (html || '').includes('activity_transaction_overview');
+        }
+
+        function getPayPalJsonItems(data) {
+            if (!data || typeof data !== 'object') return null;
+            const candidates = [
+                data.activitiesReducer && data.activitiesReducer.activities && data.activitiesReducer.activities.activityModal && data.activitiesReducer.activities.activityModal.transactions,
+                data.activitiesReducer && data.activitiesReducer.activities && data.activitiesReducer.activities.transactions,
+                data.activityModal && data.activityModal.transactions
+            ];
+            for (const items of candidates) {
+                if (Array.isArray(items) && items.length && items.some(isPayPalJsonTransaction)) {
+                    return items;
+                }
+            }
+            return null;
+        }
+
+        function isPayPalJsonTransaction(item) {
+            if (!item || typeof item !== 'object') return false;
+            return Boolean(item.counterpartyInfo || item.amountInfo || item.ftsSearchInfo);
+        }
+
+        function decodeBase64Utf8(base64) {
+            const binary = atob(base64.trim());
+            const bytes = Uint8Array.from(binary, ch => ch.charCodeAt(0));
+            if (typeof TextDecoder !== 'undefined') {
+                return new TextDecoder('utf-8').decode(bytes);
+            }
+            return decodeURIComponent(Array.from(bytes, b => '%' + b.toString(16).padStart(2, '0')).join(''));
+        }
+
+        function decodeHtmlEntities(text) {
+            if (text == null || text === '') return '';
+            const str = String(text);
+            if (!str.includes('&')) return str;
+            const textarea = document.createElement('textarea');
+            textarea.innerHTML = str;
+            return textarea.value;
+        }
+
+        function extractPayPalReactData(doc) {
+            const reactEl = doc.querySelector('[id="__react_data__"]');
+            if (!reactEl) return null;
+            const rawAttr = reactEl.getAttribute('data');
+            if (!rawAttr) return null;
+
+            try {
+                const isEncoded = (reactEl.getAttribute('data-isencoded') || '').toLowerCase() !== 'no';
+                const jsonText = isEncoded ? decodeBase64Utf8(rawAttr) : rawAttr;
+                const data = JSON.parse(jsonText);
+                const activities = data && data.activitiesReducer && data.activitiesReducer.activities;
+                const activityModal = (activities && activities.activityModal) || activities || null;
+                const transactions = activityModal && Array.isArray(activityModal.transactions)
+                    ? activityModal.transactions
+                    : [];
+                return { activityModal, transactions };
+            } catch (e) {
+                return null;
+            }
+        }
+
+        function inferPayPalReferenceYear(reactInfo, html) {
+            const endDate = reactInfo && reactInfo.activityModal && reactInfo.activityModal.endDate;
+            if (typeof endDate === 'string') {
+                const m = endDate.match(/^(\d{4})-\d{2}-\d{2}/);
+                if (m) return Number(m[1]);
+            }
+
+            if (html) {
+                const urlEndMatch = html.match(/[?&]end_date=(\d{4})-\d{2}-\d{2}/i);
+                if (urlEndMatch) return Number(urlEndMatch[1]);
+            }
+
+            if (reactInfo && reactInfo.transactions && reactInfo.transactions.length) {
+                for (const t of reactInfo.transactions) {
+                    const yr = t && t.date && Number(t.date.year);
+                    if (Number.isFinite(yr) && yr >= 1990 && yr <= 2100) return yr;
+                }
+            }
+
+            if (html) {
+                const copyMatch = html.match(/(?:©|&copy;)\s*\d{4}\s*[-–]\s*(\d{4})\s*PayPal/i);
+                if (copyMatch) return Number(copyMatch[1]);
+            }
+
+            return new Date().getFullYear();
+        }
+
+        function parseMonthNameToIndex(monthStr) {
+            if (monthStr == null || monthStr === '') return -1;
+            const cleaned = String(monthStr).trim().toLowerCase().replace(/\.$/, '');
+            if (/^\d{1,2}$/.test(cleaned)) {
+                const n = Number(cleaned);
+                return (n >= 1 && n <= 12) ? n - 1 : -1;
+            }
+            const months = {
+                jan: 0, january: 0,
+                feb: 1, february: 1,
+                mar: 2, march: 2,
+                apr: 3, april: 3,
+                may: 4,
+                jun: 5, june: 5,
+                jul: 6, july: 6,
+                aug: 7, august: 7,
+                sep: 8, sept: 8, september: 8,
+                oct: 9, october: 9,
+                nov: 10, november: 10,
+                dec: 11, december: 11
+            };
+            return Object.prototype.hasOwnProperty.call(months, cleaned) ? months[cleaned] : -1;
+        }
+
+        function makeLocalDate(year, monthIndex, day, offsetMs) {
+            if (!Number.isFinite(year) || !Number.isFinite(monthIndex) || !Number.isFinite(day)) {
+                return new Date(NaN);
+            }
+            if (monthIndex < 0 || monthIndex > 11 || day < 1 || day > 31) {
+                return new Date(NaN);
+            }
+            return new Date(year, monthIndex, day, 0, 0, 0, Math.max(0, Number(offsetMs) || 0));
+        }
+
+        function parsePayPalDateText(dateText, currentYear, prevMonthIndex, offsetMs) {
+            const text = (dateText || '').trim();
+            if (!text) return { date: new Date(NaN), year: currentYear, monthIndex: prevMonthIndex };
+
+            // YYYY-MM-DD
+            let m = text.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+            if (m) {
+                const y = Number(m[1]);
+                const mo = Number(m[2]) - 1;
+                const d = Number(m[3]);
+                return { date: makeLocalDate(y, mo, d, offsetMs), year: y, monthIndex: mo };
+            }
+
+            // M/D/YYYY
+            m = text.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/);
+            if (m) {
+                let y = Number(m[3]);
+                if (y < 100) y += 2000;
+                const mo = Number(m[1]) - 1;
+                const d = Number(m[2]);
+                return { date: makeLocalDate(y, mo, d, offsetMs), year: y, monthIndex: mo };
+            }
+
+            // Mon D, YYYY or Mon D (e.g. "Dec 9", "Dec 9, 2026", "Sep 13")
+            m = text.match(/^([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?$/);
+            if (m) {
+                const mo = parseMonthNameToIndex(m[1]);
+                const d = Number(m[2]);
+                if (mo >= 0) {
+                    let y = m[3] ? Number(m[3]) : currentYear;
+                    if (!m[3] && prevMonthIndex != null && mo > prevMonthIndex) {
+                        y -= 1;
+                    }
+                    return { date: makeLocalDate(y, mo, d, offsetMs), year: y, monthIndex: mo };
+                }
+            }
+
+            // D Mon YYYY or D Mon (e.g. "9 Dec 2026", "9 Dec")
+            m = text.match(/^(\d{1,2})\s+([A-Za-z]{3,9})\.?(?:,?\s+(\d{4}))?$/);
+            if (m) {
+                const d = Number(m[1]);
+                const mo = parseMonthNameToIndex(m[2]);
+                if (mo >= 0) {
+                    let y = m[3] ? Number(m[3]) : currentYear;
+                    if (!m[3] && prevMonthIndex != null && mo > prevMonthIndex) {
+                        y -= 1;
+                    }
+                    return { date: makeLocalDate(y, mo, d, offsetMs), year: y, monthIndex: mo };
+                }
+            }
+
+            const fallback = parseDate(text);
+            if (!Number.isNaN(fallback.getTime())) {
+                return { date: fallback, year: fallback.getFullYear(), monthIndex: fallback.getMonth() };
+            }
+            return { date: new Date(NaN), year: currentYear, monthIndex: prevMonthIndex };
+        }
+
+        function splitPayPalDescription(descText) {
+            const cleaned = decodeHtmlEntities(descText || '').replace(/\s+/g, ' ').trim();
+            if (!cleaned) return { datePart: '', typeText: '' };
+
+            const sepMatch = cleaned.match(/^(.+?)\s+[.·•]\s+(.+)$/);
+            if (sepMatch) {
+                return {
+                    datePart: sepMatch[1].trim(),
+                    typeText: sepMatch[2].trim()
+                };
+            }
+            return { datePart: '', typeText: cleaned };
+        }
+
+        function buildPayPalCategoryAndMemo({ merchantCategory, typeText, rawType, status, notes, ftsMemo, rewards }) {
+            const cleanType = (typeText || '').trim();
+            const dashIdx = cleanType.indexOf(' - ');
+            const baseType = dashIdx > -1 ? cleanType.slice(0, dashIdx).trim() : cleanType;
+            const typeDetail = dashIdx > -1 ? cleanType.slice(dashIdx + 3).trim() : '';
+
+            const cleanMerchantCategory = typeof merchantCategory === 'string' ? merchantCategory.trim() : '';
+            const category = cleanMerchantCategory
+                ? humanizeCategory(cleanMerchantCategory)
+                : (baseType || humanizeCategory(rawType || ''));
+
+            const rawMemoParts = [];
+            if (cleanMerchantCategory) {
+                if (cleanType && cleanType.toLowerCase() !== category.toLowerCase()) {
+                    rawMemoParts.push(cleanType);
+                }
+            } else if (typeDetail) {
+                rawMemoParts.push(typeDetail);
+            }
+
+            if (status && status.toUpperCase() !== 'COMPLETED') {
+                rawMemoParts.push(humanizeCategory(status));
+            }
+
+            const cleanNote = cleanQuotes(notes);
+            if (cleanNote) rawMemoParts.push(cleanNote);
+
+            const cleanFtsMemo = cleanQuotes(ftsMemo);
+            if (cleanFtsMemo) rawMemoParts.push(cleanFtsMemo);
+
+            const cleanRewards = (rewards || '').trim();
+            if (cleanRewards) {
+                rawMemoParts.push(/^rewards\b/i.test(cleanRewards) ? cleanRewards : `Rewards: ${cleanRewards}`);
+            }
+
+            const seen = new Set();
+            const memoParts = [];
+            for (const part of rawMemoParts) {
+                const key = part.toLowerCase();
+                if (!seen.has(key)) {
+                    seen.add(key);
+                    memoParts.push(part);
+                }
+            }
+
+            return {
+                category,
+                memo: memoParts.join(' | ')
+            };
+        }
+
+        function mapPayPalJsonTransaction(t, orderOffsetMs) {
+            const d = t.date || {};
+            const fts = t.ftsSearchInfo || {};
+
+            let dateRaw = new Date(NaN);
+            const year = Number(d.year);
+            const monthIndex = parseMonthNameToIndex(d.month);
+            const day = Number(d.day);
+            if (Number.isFinite(year) && monthIndex >= 0 && Number.isFinite(day)) {
+                dateRaw = makeLocalDate(year, monthIndex, day, orderOffsetMs);
+            } else if (fts.date && (fts.date.withFullYear || fts.date.medium)) {
+                const parsed = parsePayPalDateText(fts.date.withFullYear || fts.date.medium, new Date().getFullYear(), null, orderOffsetMs);
+                dateRaw = parsed.date;
+            } else if (d.rawDate && d.rawDate.date) {
+                dateRaw = d.rawDate.date;
+            }
+
+            const amountText = decodeHtmlEntities(
+                (t.amountInfo && t.amountInfo.contents && t.amountInfo.contents.amountText) || fts.displayAmount || ''
+            ).trim();
+            const amtClass = (t.amountInfo && t.amountInfo.classNames && t.amountInfo.classNames.transactionAmountClassName) || '';
+            const isCredit = amountText.includes('+') || /\bisCredit\b/.test(amtClass);
+            const amount = formatAmountFromText(amountText, isCredit);
+
+            const payee = decodeHtmlEntities(
+                (t.counterpartyInfo && t.counterpartyInfo.counterpartyName) || fts.counterparty || ''
+            ).trim();
+
+            const descText = decodeHtmlEntities(
+                (t.descriptionInfo && t.descriptionInfo.content && t.descriptionInfo.content.transactionDescriptionText) || ''
+            );
+            const splitDesc = splitPayPalDescription(descText);
+            const typeText = decodeHtmlEntities(fts.displayType || '').trim() || splitDesc.typeText;
+
+            const merchantCategory = typeof fts.merchantCategory === 'string'
+                ? decodeHtmlEntities(fts.merchantCategory).trim()
+                : '';
+            const notes = decodeHtmlEntities((t.notesInfo && t.notesInfo.notes) || fts.notes || '');
+            const ftsMemo = decodeHtmlEntities(fts.memo || '');
+            const rewards = decodeHtmlEntities((t.quantumLeapRewardsSummary && t.quantumLeapRewardsSummary.rewardsText) || '');
+
+            const { category, memo } = buildPayPalCategoryAndMemo({
+                merchantCategory,
+                typeText,
+                rawType: t.type,
+                status: t.status,
+                notes,
+                ftsMemo,
+                rewards
+            });
+
+            return {
+                dateRaw,
+                amount,
+                payee,
+                category,
+                memo
+            };
+        }
+
+        function getPayPalDomItemId(item) {
+            const classAttr = item.getAttribute('class') || '';
+            const classMatch = classAttr.match(/\bjs_transactionItem-([^\s]+)/);
+            if (classMatch) return classMatch[1];
+
+            const ariaControls = item.getAttribute('aria-controls') || '';
+            const ariaMatch = ariaControls.match(/^transactionDetails-(.+)$/);
+            if (ariaMatch) return ariaMatch[1];
+
+            return '';
+        }
+
+        function detectPayPalDomStatus(item) {
+            const pendingAncestor = item.closest('[class*="pending"], [data-testid*="pending"]');
+            if (pendingAncestor) return 'Pending';
+
+            let node = item;
+            while (node && node.tagName !== 'BODY') {
+                let prev = node.previousElementSibling;
+                while (prev) {
+                    const cls = prev.getAttribute('class') || '';
+                    if (cls.includes('listBucketHeader_pending')) return 'Pending';
+                    if (cls.includes('listBucketHeader_completed')) return 'COMPLETED';
+                    prev = prev.previousElementSibling;
+                }
+                node = node.parentElement;
+            }
+            return 'COMPLETED';
+        }
+
+        function extractPayPalFromHTML(doc, html) {
+            const reactInfo = extractPayPalReactData(doc);
+            const reactTxns = (reactInfo && reactInfo.transactions) || [];
+            const reactById = new Map();
+            reactTxns.forEach(t => {
+                if (t && t.id) reactById.set(String(t.id), t);
+            });
+
+            const domItems = Array.from(
+                doc.querySelectorAll('.list_item[class*="js_transactionItem-"], .list_item[aria-controls^="transactionDetails-"]')
+            );
+
+            const transactions = [];
+
+            if (domItems.length > 0) {
+                let currentYear = inferPayPalReferenceYear(reactInfo, html);
+                let prevMonthIndex = null;
+
+                domItems.forEach((item, idx) => {
+                    // Update running year from bucket subheader (PayPal places .listBucketSubHeader inside the first .list_item of each bucket)
+                    const subHeaderEl = item.querySelector('.listBucketSubHeader')
+                        || (item.previousElementSibling && item.previousElementSibling.classList && item.previousElementSibling.classList.contains('listBucketSubHeader')
+                            ? item.previousElementSibling
+                            : null);
+                    if (subHeaderEl) {
+                        const yrMatch = (subHeaderEl.textContent || '').match(/\b((?:19|20)\d{2})\b/);
+                        if (yrMatch) {
+                            currentYear = Number(yrMatch[1]);
+                            prevMonthIndex = null;
+                        }
+                    }
+
+                    const orderOffsetMs = domItems.length - idx;
+                    const txnId = getPayPalDomItemId(item);
+                    const reactTxn = txnId ? reactById.get(txnId) : null;
+
+                    if (reactTxn) {
+                        const mapped = mapPayPalJsonTransaction(reactTxn, orderOffsetMs);
+                        if (mapped.dateRaw instanceof Date && !Number.isNaN(mapped.dateRaw.getTime())) {
+                            currentYear = mapped.dateRaw.getFullYear();
+                            prevMonthIndex = mapped.dateRaw.getMonth();
+                        }
+                        if (mapped.payee || mapped.amount !== '0.00') {
+                            transactions.push(mapped);
+                        }
+                        return;
+                    }
+
+                    // DOM-only transaction (e.g. loaded via "See more" or pasted HTML fragment)
+                    const payeeEl = item.querySelector('[data-testid="counterparty_name"], .counterparty_name');
+                    const payee = payeeEl ? payeeEl.textContent.trim() : '';
+
+                    const amountEl = item.querySelector('[data-testid="transaction_amount"], .txn_amt_font');
+                    const amountText = amountEl ? amountEl.textContent.trim() : '';
+                    const isCredit = amountText.includes('+') || Boolean(item.querySelector('.isCredit'));
+                    const amount = formatAmountFromText(amountText, isCredit);
+
+                    const descEl = item.querySelector('[data-testid="transaction_description"], .transaction_type_text, .transaction_type_text_with_notes');
+                    const descText = descEl ? descEl.textContent.trim() : '';
+                    const { datePart, typeText } = splitPayPalDescription(descText);
+
+                    const parsedDate = parsePayPalDateText(datePart, currentYear, prevMonthIndex, orderOffsetMs);
+                    currentYear = parsedDate.year;
+                    prevMonthIndex = parsedDate.monthIndex;
+
+                    const notesEl = item.querySelector('[data-testid="transaction-notes"], .transaction_notes');
+                    const notes = notesEl ? notesEl.textContent.trim() : '';
+
+                    const rewardsEl = item.querySelector('[data-testid="rewards-points-container"]');
+                    const rewards = rewardsEl ? rewardsEl.textContent.trim() : '';
+
+                    const status = detectPayPalDomStatus(item);
+                    const { category, memo } = buildPayPalCategoryAndMemo({
+                        merchantCategory: '',
+                        typeText,
+                        rawType: '',
+                        status,
+                        notes,
+                        ftsMemo: '',
+                        rewards
+                    });
+
+                    if (payee || amountText) {
+                        transactions.push({
+                            dateRaw: parsedDate.date,
+                            amount,
+                            payee,
+                            category,
+                            memo
+                        });
+                    }
+                });
+            } else if (reactTxns.length > 0) {
+                reactTxns.forEach((t, idx) => {
+                    const mapped = mapPayPalJsonTransaction(t, reactTxns.length - idx);
+                    if (mapped.payee || mapped.amount !== '0.00') {
+                        transactions.push(mapped);
+                    }
+                });
+            }
+
+            if (!transactions.length) {
+                throw new Error('No PayPal transactions were found in the HTML. Make sure the saved PayPal Activities page includes visible transactions.');
+            }
+
+            return { transactions, source: 'PayPal HTML' };
         }
 
         function extractTransactionsFromRawHTML(html) {
